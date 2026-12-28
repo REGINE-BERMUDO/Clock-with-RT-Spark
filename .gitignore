@@ -1,0 +1,8 @@
+# STM32CubeIDE managed build outputs
+/Debug/
+/Release/
+/build/
+
+# Local debugger and Eclipse workspace state
+/*.launch
+/.metadata/
