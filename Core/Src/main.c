@@ -49,13 +49,10 @@ TIM_HandleTypeDef htim3;
 SRAM_HandleTypeDef hsram1;
 
 /* USER CODE BEGIN PV */
-volatile uint8_t updateled = 0;
-volatile uint8_t lcd_update_requested = 0;
-
-volatile uint16_t global_time = 0;
-
-RTC_TimeTypeDef sTime = {0};
-RTC_DateTypeDef sDate = {0};
+/* Interrupts publish requests. The foreground renders the latest phase. */
+static volatile uint8_t updateled;
+static volatile uint8_t lcd_update_requested;
+static volatile uint16_t global_time;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -71,50 +68,54 @@ static void MX_RTC_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
-	if(htim->Instance == TIM2) {
-		updateled = 1;
-	}
-
-	if(htim->Instance == TIM3) {
-		global_time++;
-
-		if(global_time >= 1000) {
-			global_time = 0;
-		}
-
-		if(global_time % 100 == 0) {
-			lcd_update_requested = 1;
-		}
-	}
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM2)
+  {
+    updateled = 1;
+  }
+  else if (htim->Instance == TIM3)
+  {
+    /* Independent timer phase, not a fraction sampled from the RTC. */
+    global_time = (global_time + 1U) % 1000U;
+    if (global_time % 100U == 0U)
+    {
+      lcd_update_requested = 1;
+    }
+  }
 }
 
-void ledFade(uint16_t system_ms) {
-    uint32_t duty_cycle = 0;
+static void ledFade(uint16_t phase_ms)
+{
+  const uint32_t peak = __HAL_TIM_GET_AUTORELOAD(&htim2);
+  const uint32_t fade_ms = 600U;
+  uint32_t compare = 0U;
 
-    // Use the absolute system time instead of a local counter
-    if(system_ms <= 600) {
-        duty_cycle = 159 - ((159 * (uint16_t)system_ms) / 600);
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, duty_cycle);
-    } else {
-        // Explicitly keep the LED off from 601ms to 999ms
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
-    }
+  if (phase_ms < fade_ms)
+  {
+    compare = peak - (peak * phase_ms) / fade_ms;
+  }
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, compare);
+}
 
+static void lcdUpdate(uint16_t phase_ms)
+{
+  RTC_TimeTypeDef time;
+  RTC_DateTypeDef date;
+  char line[20];
 
-	}
+  /* Reading the date releases the RTC shadow registers after GetTime. */
+  if (HAL_RTC_GetTime(&hrtc, &time, RTC_FORMAT_BIN) != HAL_OK ||
+      HAL_RTC_GetDate(&hrtc, &date, RTC_FORMAT_BIN) != HAL_OK)
+  {
+    return; /* Keep the previous frame until the next refresh request. */
+  }
 
-
-void lcdUpdate() {
-	HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
-	HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
-
-	char timeINlcd[20];
-
-	sprintf(timeINlcd, "%02d:%02d:%02d:%03d", sTime.Hours, sTime.Minutes, sTime.Seconds, global_time);
-
-    lcd_set_color(GREEN , BLACK);
-	lcd_show_string(8, 100, 32, timeINlcd);
+  snprintf(line, sizeof line, "%02u:%02u:%02u:%03u",
+           (unsigned)time.Hours, (unsigned)time.Minutes,
+           (unsigned)time.Seconds, (unsigned)phase_ms);
+  lcd_set_color(GREEN, BLACK);
+  lcd_show_string(8, 100, 32, line);
 }
 /* USER CODE END 0 */
 
@@ -152,12 +153,13 @@ int main(void)
   MX_TIM3_Init();
   MX_RTC_Init();
   /* USER CODE BEGIN 2 */
-  HAL_TIM_Base_Start_IT(&htim2);
-  HAL_TIM_Base_Start_IT(&htim3);
-
-  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
-
-  drv_lcd_init();
+  if (HAL_TIM_Base_Start_IT(&htim2) != HAL_OK ||
+      HAL_TIM_Base_Start_IT(&htim3) != HAL_OK ||
+      HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK ||
+      drv_lcd_init() != 0)
+  {
+    Error_Handler();
+  }
   lcd_clear(GREEN);
   /* USER CODE END 2 */
 
@@ -168,16 +170,27 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  if(updateled == 1) {
-		  updateled = 0;
-		  ledFade(global_time);
-	  }
+    if (updateled || lcd_update_requested)
+    {
+      /* Take both flags together so an IRQ cannot be lost during clear. */
+      uint32_t mask = __get_PRIMASK();
+      __disable_irq();
+      uint8_t fade = updateled;
+      uint8_t refresh = lcd_update_requested;
+      uint16_t phase_ms = global_time;
+      updateled = 0;
+      lcd_update_requested = 0;
+      __set_PRIMASK(mask);
 
-	  if(lcd_update_requested == 1) {
-		  lcd_update_requested = 0;
-		  lcdUpdate();
-	  }
-
+      if (fade)
+      {
+        ledFade(phase_ms);
+      }
+      if (refresh)
+      {
+        lcdUpdate(phase_ms);
+      }
+    }
   }
   /* USER CODE END 3 */
 }
